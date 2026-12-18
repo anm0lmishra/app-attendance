@@ -1,10 +1,24 @@
 import 'dart:convert';
 
+import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:intl/intl.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:attendance_management/main.dart';
+
+// Startup loading does real platform I/O (the documents folder lookup), which
+// only completes outside the test's fake clock. Let it finish, then settle.
+Future<void> pumpApp(WidgetTester tester) async {
+  await tester.pumpWidget(const MyApp());
+  for (var i = 0;
+      i < 40 && find.byType(CircularProgressIndicator).evaluate().isNotEmpty;
+      i++) {
+    await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
+    await tester.pump();
+  }
+  await tester.pumpAndSettle();
+}
 
 void main() {
   group('SubjectAttendance JSON', () {
@@ -74,8 +88,7 @@ void main() {
   group('App', () {
     testWidgets('starts with default subjects', (tester) async {
       SharedPreferences.setMockInitialValues({});
-      await tester.pumpWidget(const MyApp());
-      await tester.pumpAndSettle();
+      await pumpApp(tester);
 
       expect(find.text('Haaziri'), findsOneWidget);
       expect(find.text('Subject 1'), findsOneWidget);
@@ -93,8 +106,7 @@ void main() {
         }),
       });
 
-      await tester.pumpWidget(const MyApp());
-      await tester.pumpAndSettle();
+      await pumpApp(tester);
 
       expect(find.text('Maths'), findsOneWidget);
       expect(find.text('Physics'), findsOneWidget);
