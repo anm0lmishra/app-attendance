@@ -1,4 +1,6 @@
 import 'package:flutter/material.dart';
+import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'package:image_picker/image_picker.dart';
 import 'package:intl/intl.dart';
@@ -55,7 +57,7 @@ class _MyAppState extends State<MyApp> {
     }
     setState(() {
       _themeColor = themeColors[colorIndex];
-      _isDarkTheme = colorIndex == themeColors.length - 1; // Last color is dark thgit remote add origin https://github.com/rkcribber/app-attendanceeme
+      _isDarkTheme = colorIndex == themeColors.length - 1; // Last color is dark theme
     });
   }
 
@@ -96,6 +98,14 @@ class _MyAppState extends State<MyApp> {
 // Enum for attendance status
 enum AttendanceStatus { none, present, absent, cancelled, bunk }
 
+// Where a photo proof came from. This decides how its GPS data is described:
+// a camera photo's location is recorded at capture time, while a gallery
+// photo's location is only where the phone was when the photo was attached.
+enum ProofSource { camera, gallery }
+
+// Why a GPS fix could not be recorded.
+enum LocationFailure { serviceDisabled, denied, deniedForever, timeout, error }
+
 // Model for location data
 class LocationData {
   final double latitude;
@@ -109,21 +119,106 @@ class LocationData {
     this.address,
     required this.timestamp,
   });
+
+  Map<String, dynamic> toJson() => {
+        'lat': latitude,
+        'lng': longitude,
+        'address': address,
+        'ts': timestamp.toIso8601String(),
+      };
+
+  factory LocationData.fromJson(Map<String, dynamic> json) => LocationData(
+        latitude: (json['lat'] as num).toDouble(),
+        longitude: (json['lng'] as num).toDouble(),
+        address: json['address'] as String?,
+        timestamp: DateTime.parse(json['ts'] as String),
+      );
+}
+
+// Result of a location lookup: either data or the reason it failed.
+class LocationResult {
+  final LocationData? data;
+  final LocationFailure? failure;
+
+  const LocationResult.success(LocationData this.data) : failure = null;
+  const LocationResult.failed(LocationFailure this.failure) : data = null;
 }
 
 // Model for subject attendance
 class SubjectAttendance {
   final String subjectName;
   AttendanceStatus status;
+  // File name of the photo inside the app's proofs folder (not a full path:
+  // the iOS app container path changes across updates). Older values may be
+  // absolute paths; resolve them with _MyHomePageState._resolveProofFile.
   String? photoPath;
   LocationData? location;
+  ProofSource? photoSource;
+  // When the photo was attached in the app (may differ from the class date).
+  DateTime? photoAddedAt;
 
   SubjectAttendance({
     required this.subjectName,
     this.status = AttendanceStatus.none,
     this.photoPath,
     this.location,
+    this.photoSource,
+    this.photoAddedAt,
   });
+
+  SubjectAttendance copyWith({required String subjectName}) => SubjectAttendance(
+        subjectName: subjectName,
+        status: status,
+        photoPath: photoPath,
+        location: location,
+        photoSource: photoSource,
+        photoAddedAt: photoAddedAt,
+      );
+
+  Map<String, dynamic> toJson() => {
+        'subject': subjectName,
+        'status': status.name,
+        'photo': photoPath,
+        'location': location?.toJson(),
+        'photoSource': photoSource?.name,
+        'photoAddedAt': photoAddedAt?.toIso8601String(),
+      };
+
+  factory SubjectAttendance.fromJson(Map<String, dynamic> json) {
+    final statusName = json['status'] as String?;
+    final sourceName = json['photoSource'] as String?;
+    final addedAt = json['photoAddedAt'] as String?;
+    return SubjectAttendance(
+      subjectName: json['subject'] as String,
+      status: AttendanceStatus.values.firstWhere(
+        (s) => s.name == statusName,
+        orElse: () => AttendanceStatus.none,
+      ),
+      photoPath: json['photo'] as String?,
+      location: json['location'] == null
+          ? null
+          : LocationData.fromJson(Map<String, dynamic>.from(json['location'] as Map)),
+      photoSource: sourceName == null
+          ? null
+          : ProofSource.values.where((s) => s.name == sourceName).firstOrNull,
+      photoAddedAt: addedAt == null ? null : DateTime.tryParse(addedAt),
+    );
+  }
+}
+
+// Human-readable description of how a record's photo and GPS were captured.
+// Used in the app and in PDF reports so the proof never claims more than the
+// app actually knows.
+String describeProofSource(SubjectAttendance subject) {
+  switch (subject.photoSource) {
+    case ProofSource.camera:
+      return 'Photo taken live with the in-app camera; GPS recorded at capture time.';
+    case ProofSource.gallery:
+      return 'Photo attached from gallery; GPS shows where the phone was when it was '
+          'attached, not where the photo was taken.';
+    case null:
+      return 'Photo source not recorded.';
+  }
 }
 
 class MyHomePage extends StatefulWidget {
@@ -167,18 +262,85 @@ class _MyHomePageState extends State<MyHomePage> {
   String _profileEmail = '';
   String _profileCollege = '';
   String _profileAdmissionNo = '';
+  // File name inside the documents folder (older installs stored a full path).
   String? _profilePicturePath;
+
+  // App documents folder, resolved once at startup. Photos are stored under it
+  // and referenced by file name so they survive app updates.
+  String? _docsDir;
+
+  static const String _attendanceDataKey = 'attendanceData';
+  static const String _proofsFolder = 'proofs';
 
   @override
   void initState() {
     super.initState();
-    _loadSubjectNames();
-    _loadProfileData();
+    _initialize();
+  }
+
+  Future<void> _initialize() async {
+    try {
+      _docsDir = (await getApplicationDocumentsDirectory()).path;
+    } catch (e) {
+      debugPrint('Could not resolve documents directory: $e');
+    }
+    await _loadProfileData();
+    await _loadSubjectNames();
+    await _loadAttendanceData();
+    if (!mounted) return;
+    setState(() {
+      _initializeDateAttendance(selectedDate);
+      _isLoading = false;
+    });
+  }
+
+  // Resolve a stored photo reference to a file. New records store just a file
+  // name; older ones stored an absolute path, which breaks on iOS when the app
+  // container moves, so fall back to the same file name in the current folder.
+  File? _resolveStoredFile(String? stored, {String? subfolder}) {
+    if (stored == null || stored.isEmpty) return null;
+    final folder = _docsDir == null
+        ? null
+        : (subfolder == null ? _docsDir! : '$_docsDir/$subfolder');
+    final storedFile = File(stored);
+    if (storedFile.isAbsolute) {
+      if (storedFile.existsSync() || folder == null) return storedFile;
+      return File('$folder/${storedFile.uri.pathSegments.last}');
+    }
+    if (folder == null) return null;
+    return File('$folder/$stored');
+  }
+
+  File? _resolveProofFile(String? stored) =>
+      _resolveStoredFile(stored, subfolder: _proofsFolder);
+
+  File? get _profilePictureFile => _resolveStoredFile(_profilePicturePath);
+
+  // Copy a picked photo out of the picker's temporary cache into permanent
+  // app storage. Returns the stored file name.
+  Future<String> _persistProofPhoto(XFile photo, String dateKey, String subjectName) async {
+    final docsDir = _docsDir ?? (await getApplicationDocumentsDirectory()).path;
+    final dir = Directory('$docsDir/$_proofsFolder');
+    await dir.create(recursive: true);
+    final safeSubject = subjectName.replaceAll(RegExp(r'[^\w-]'), '_');
+    final fileName = '${dateKey}_${safeSubject}_${DateTime.now().millisecondsSinceEpoch}.jpg';
+    await File(photo.path).copy('${dir.path}/$fileName');
+    return fileName;
+  }
+
+  Future<void> _deleteStoredFile(File? file) async {
+    if (file == null) return;
+    try {
+      if (await file.exists()) await file.delete();
+    } catch (e) {
+      debugPrint('Could not delete ${file.path}: $e');
+    }
   }
 
   // Load profile data from persistent storage
   Future<void> _loadProfileData() async {
     final prefs = await SharedPreferences.getInstance();
+    if (!mounted) return;
     setState(() {
       _profileName = prefs.getString('profileName') ?? '';
       _profileContact = prefs.getString('profileContact') ?? '';
@@ -187,6 +349,56 @@ class _MyHomePageState extends State<MyHomePage> {
       _profileAdmissionNo = prefs.getString('profileAdmissionNo') ?? '';
       _profilePicturePath = prefs.getString('profilePicturePath');
     });
+  }
+
+  // Load all attendance records from persistent storage.
+  Future<void> _loadAttendanceData() async {
+    // The first build runs before loading finishes and creates a placeholder
+    // entry for today using the default subject names; discard it.
+    _attendanceData.clear();
+    final prefs = await SharedPreferences.getInstance();
+    final raw = prefs.getString(_attendanceDataKey);
+    if (raw == null) return;
+    try {
+      final decoded = jsonDecode(raw) as Map<String, dynamic>;
+      final loaded = <String, List<SubjectAttendance>>{};
+      decoded.forEach((dateKey, list) {
+        final records = (list as List)
+            .map((e) => SubjectAttendance.fromJson(Map<String, dynamic>.from(e as Map)))
+            .toList();
+        // Make sure every current subject has a record for this date.
+        for (final name in subjectNames) {
+          if (!records.any((r) => r.subjectName == name)) {
+            records.add(SubjectAttendance(subjectName: name));
+          }
+        }
+        loaded[dateKey] = records;
+      });
+      _attendanceData
+        ..clear()
+        ..addAll(loaded);
+    } catch (e) {
+      // Never overwrite unreadable data: keep a copy so it can be recovered.
+      debugPrint('Failed to load attendance data: $e');
+      await prefs.setString('${_attendanceDataKey}_corruptBackup', raw);
+    }
+  }
+
+  // Save all attendance records to persistent storage.
+  Future<void> _saveAttendanceData() async {
+    // Saving before the stored data is loaded would overwrite it.
+    if (_isLoading) return;
+    final prefs = await SharedPreferences.getInstance();
+    // Skip dates that were only viewed and have nothing recorded.
+    final toSave = <String, dynamic>{};
+    _attendanceData.forEach((dateKey, list) {
+      final hasData = list.any((a) =>
+          a.status != AttendanceStatus.none || a.photoPath != null || a.location != null);
+      if (hasData) {
+        toSave[dateKey] = list.map((a) => a.toJson()).toList();
+      }
+    });
+    await prefs.setString(_attendanceDataKey, jsonEncode(toSave));
   }
 
   // Save profile data to persistent storage
@@ -244,8 +456,12 @@ class _MyHomePageState extends State<MyHomePage> {
       builder: (context) => PopScope(
         onPopInvokedWithResult: (didPop, result) {
           // If dialog is closed without saving, revert to original color
+          // and discard any newly picked (unsaved) profile picture.
           if (didPop && result != true) {
             widget.onThemeChanged(widget.themeColors[originalThemeColorIndex]);
+            if (tempProfilePicture != _profilePicturePath) {
+              _deleteStoredFile(_resolveStoredFile(tempProfilePicture));
+            }
           }
         },
         child: StatefulBuilder(
@@ -303,12 +519,21 @@ class _MyHomePageState extends State<MyHomePage> {
                               imageQuality: 80,
                             );
                             if (image != null) {
-                              // Copy to app documents for persistence
-                              final appDir = await getApplicationDocumentsDirectory();
-                              final fileName = 'profile_picture.jpg';
-                              final savedImage = await File(image.path).copy('${appDir.path}/$fileName');
+                              // Copy to app documents for persistence. A unique
+                              // name per pick avoids stale image caching and
+                              // keeps the saved picture intact if this dialog
+                              // is cancelled. Store the name, not the full path.
+                              final appDir = _docsDir ??
+                                  (await getApplicationDocumentsDirectory()).path;
+                              final fileName =
+                                  'profile_${DateTime.now().millisecondsSinceEpoch}.jpg';
+                              await File(image.path).copy('$appDir/$fileName');
+                              // Drop a previous unsaved pick from this dialog.
+                              if (tempProfilePicture != _profilePicturePath) {
+                                await _deleteStoredFile(_resolveStoredFile(tempProfilePicture));
+                              }
                               setDialogState(() {
-                                tempProfilePicture = savedImage.path;
+                                tempProfilePicture = fileName;
                               });
                             }
                           },
@@ -317,8 +542,8 @@ class _MyHomePageState extends State<MyHomePage> {
                               CircleAvatar(
                                 radius: 50,
                                 backgroundColor: Colors.deepPurple.shade100,
-                                backgroundImage: tempProfilePicture != null
-                                    ? FileImage(File(tempProfilePicture!))
+                                backgroundImage: _resolveStoredFile(tempProfilePicture) != null
+                                    ? FileImage(_resolveStoredFile(tempProfilePicture)!)
                                     : null,
                                 child: tempProfilePicture == null
                                     ? const Icon(Icons.face, size: 50, color: Colors.deepPurple)
@@ -555,6 +780,12 @@ class _MyHomePageState extends State<MyHomePage> {
                           return;
                         }
 
+                        // Capture these before any await: the dialog context
+                        // must not be used after an async gap.
+                        final navigator = Navigator.of(context);
+                        final messenger = ScaffoldMessenger.of(context);
+                        final previousPicture = _profilePicturePath;
+
                         setState(() {
                           _profileName = nameController.text.trim();
                           _profileContact = contact;
@@ -564,12 +795,17 @@ class _MyHomePageState extends State<MyHomePage> {
                           _profilePicturePath = tempProfilePicture;
                         });
                         await _saveProfileData();
-                        
+                        if (previousPicture != tempProfilePicture) {
+                          await _deleteStoredFile(_resolveStoredFile(previousPicture));
+                        }
+
                         // Save and apply theme color
                         await _saveThemeColor(selectedThemeColorIndex);
                         widget.onThemeChanged(widget.themeColors[selectedThemeColorIndex]);
-                        Navigator.pop(context);
-                        ScaffoldMessenger.of(context).showSnackBar(
+                        // Pop with `true` so PopScope does not revert the
+                        // theme that was just saved.
+                        navigator.pop(true);
+                        messenger.showSnackBar(
                           const SnackBar(
                             content: Text('Profile saved successfully!'),
                             backgroundColor: Colors.green,
@@ -598,14 +834,26 @@ class _MyHomePageState extends State<MyHomePage> {
     final prefs = await SharedPreferences.getInstance();
     final savedSubjects = prefs.getStringList('subjectNames');
     if (savedSubjects != null && savedSubjects.isNotEmpty) {
-      setState(() {
-        subjectNames = savedSubjects;
-      });
+      subjectNames = savedSubjects;
     }
-    _initializeDateAttendance(selectedDate);
-    setState(() {
-      _isLoading = false;
-    });
+  }
+
+  // Subject names identify attendance records, so they must be unique.
+  bool _isDuplicateSubject(String name, {int? exceptIndex}) {
+    final lower = name.toLowerCase();
+    for (var i = 0; i < subjectNames.length; i++) {
+      if (i != exceptIndex && subjectNames[i].toLowerCase() == lower) return true;
+    }
+    return false;
+  }
+
+  void _showDuplicateSubjectError(BuildContext context, String name) {
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text('A subject named "$name" already exists'),
+        backgroundColor: Colors.red,
+      ),
+    );
   }
 
   // Save subject names to persistent storage
@@ -636,27 +884,27 @@ class _MyHomePageState extends State<MyHomePage> {
           ),
           ElevatedButton(
             onPressed: () {
-              if (controller.text.trim().isNotEmpty) {
+              final newName = controller.text.trim();
+              if (newName.isNotEmpty) {
+                if (_isDuplicateSubject(newName, exceptIndex: index)) {
+                  _showDuplicateSubjectError(context, newName);
+                  return;
+                }
                 setState(() {
                   final oldName = subjectNames[index];
-                  subjectNames[index] = controller.text.trim();
-                  // Update attendance data for all dates
-                  _attendanceData.forEach((dateKey, attendanceList) {
-                    for (var attendance in attendanceList) {
-                      if (attendance.subjectName == oldName) {
-                        // We need to create a new SubjectAttendance since subjectName is final
-                        final idx = attendanceList.indexOf(attendance);
-                        attendanceList[idx] = SubjectAttendance(
-                          subjectName: controller.text.trim(),
-                          status: attendance.status,
-                          photoPath: attendance.photoPath,
-                          location: attendance.location,
-                        );
+                  subjectNames[index] = newName;
+                  // Update attendance data for all dates (subjectName is
+                  // final, so replace each matching record with a copy).
+                  for (final attendanceList in _attendanceData.values) {
+                    for (var i = 0; i < attendanceList.length; i++) {
+                      if (attendanceList[i].subjectName == oldName) {
+                        attendanceList[i] = attendanceList[i].copyWith(subjectName: newName);
                       }
                     }
-                  });
+                  }
                 });
                 _saveSubjectNames();
+                _saveAttendanceData();
                 Navigator.pop(context);
                 ScaffoldMessenger.of(context).showSnackBar(
                   const SnackBar(
@@ -696,17 +944,21 @@ class _MyHomePageState extends State<MyHomePage> {
           ),
           ElevatedButton(
             onPressed: () {
-              if (controller.text.trim().isNotEmpty) {
+              final newName = controller.text.trim();
+              if (newName.isNotEmpty) {
+                if (_isDuplicateSubject(newName)) {
+                  _showDuplicateSubjectError(context, newName);
+                  return;
+                }
                 setState(() {
-                  subjectNames.add(controller.text.trim());
+                  subjectNames.add(newName);
                   // Add to all existing attendance data
-                  _attendanceData.forEach((dateKey, attendanceList) {
-                    attendanceList.add(SubjectAttendance(
-                      subjectName: controller.text.trim(),
-                    ));
-                  });
+                  for (final attendanceList in _attendanceData.values) {
+                    attendanceList.add(SubjectAttendance(subjectName: newName));
+                  }
                 });
                 _saveSubjectNames();
+                _saveAttendanceData();
                 Navigator.pop(context);
                 ScaffoldMessenger.of(context).showSnackBar(
                   SnackBar(
@@ -739,14 +991,23 @@ class _MyHomePageState extends State<MyHomePage> {
           ElevatedButton(
             style: ElevatedButton.styleFrom(backgroundColor: Colors.red),
             onPressed: () {
+              final orphanedPhotos = <File>[];
               setState(() {
                 subjectNames.removeAt(index);
                 // Remove from all attendance data
-                _attendanceData.forEach((dateKey, attendanceList) {
+                for (final attendanceList in _attendanceData.values) {
+                  for (final a in attendanceList) {
+                    final file = a.subjectName == subjectName ? _resolveProofFile(a.photoPath) : null;
+                    if (file != null) orphanedPhotos.add(file);
+                  }
                   attendanceList.removeWhere((a) => a.subjectName == subjectName);
-                });
+                }
               });
               _saveSubjectNames();
+              _saveAttendanceData();
+              for (final file in orphanedPhotos) {
+                _deleteStoredFile(file);
+              }
               Navigator.pop(context);
               ScaffoldMessenger.of(context).showSnackBar(
                 SnackBar(
@@ -885,108 +1146,228 @@ class _MyHomePageState extends State<MyHomePage> {
     }
   }
 
-  Future<LocationData?> _getCurrentLocation() async {
+  bool _isSameDay(DateTime a, DateTime b) =>
+      a.year == b.year && a.month == b.month && a.day == b.day;
+
+  Future<LocationResult> _getCurrentLocation() async {
     try {
       // Check if location services are enabled
-      bool serviceEnabled = await Geolocator.isLocationServiceEnabled();
-      if (!serviceEnabled) {
-        return null;
+      if (!await Geolocator.isLocationServiceEnabled()) {
+        return const LocationResult.failed(LocationFailure.serviceDisabled);
       }
 
       // Check permissions
       LocationPermission permission = await Geolocator.checkPermission();
       if (permission == LocationPermission.denied) {
         permission = await Geolocator.requestPermission();
-        if (permission == LocationPermission.denied) {
-          return null;
-        }
       }
-
+      if (permission == LocationPermission.denied) {
+        return const LocationResult.failed(LocationFailure.denied);
+      }
       if (permission == LocationPermission.deniedForever) {
-        return null;
+        return const LocationResult.failed(LocationFailure.deniedForever);
       }
 
-      // Get current position
-      Position position = await Geolocator.getCurrentPosition(
-        desiredAccuracy: LocationAccuracy.high,
+      // Get current position, but never hang indefinitely waiting for a fix.
+      final Position position = await Geolocator.getCurrentPosition(
+        locationSettings: const LocationSettings(
+          accuracy: LocationAccuracy.high,
+          timeLimit: Duration(seconds: 15),
+        ),
       );
 
       // Try to get address from coordinates
       String? address;
       try {
-        List<Placemark> placemarks = await placemarkFromCoordinates(
+        final placemarks = await placemarkFromCoordinates(
           position.latitude,
           position.longitude,
-        );
+        ).timeout(const Duration(seconds: 10));
         if (placemarks.isNotEmpty) {
-          Placemark place = placemarks.first;
-          address = '${place.street}, ${place.locality}, ${place.administrativeArea}';
+          final place = placemarks.first;
+          final parts = [place.street, place.locality, place.administrativeArea]
+              .where((p) => p != null && p.isNotEmpty);
+          if (parts.isNotEmpty) address = parts.join(', ');
         }
       } catch (e) {
         // Address lookup failed, but we still have coordinates
-        address = null;
+        debugPrint('Address lookup failed: $e');
       }
 
-      return LocationData(
+      return LocationResult.success(LocationData(
         latitude: position.latitude,
         longitude: position.longitude,
         address: address,
         timestamp: DateTime.now(),
-      );
+      ));
+    } on TimeoutException {
+      return const LocationResult.failed(LocationFailure.timeout);
     } catch (e) {
-      return null;
+      debugPrint('Location lookup failed: $e');
+      return const LocationResult.failed(LocationFailure.error);
     }
   }
 
-  Future<void> _takePhoto(int subjectIndex) async {
-    final XFile? photo = await _picker.pickImage(
-      source: ImageSource.camera,
-      imageQuality: 80,
-    );
-    if (photo != null) {
-      // Get GPS location when taking photo
-      final location = await _getCurrentLocation();
-      
-      setState(() {
-        currentDayAttendance[subjectIndex].photoPath = photo.path;
-        currentDayAttendance[subjectIndex].location = location;
-      });
-
-      // Show confirmation with location
-      if (mounted && location != null) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text('Photo saved with GPS: ${location.latitude.toStringAsFixed(4)}, ${location.longitude.toStringAsFixed(4)}'),
-            backgroundColor: Colors.green,
-          ),
+  // Tell the user why GPS was not recorded, with a shortcut to fix it.
+  void _showLocationFailure(LocationFailure failure) {
+    if (!mounted) return;
+    String message;
+    SnackBarAction? action;
+    switch (failure) {
+      case LocationFailure.serviceDisabled:
+        message = 'Photo saved without GPS: location services are turned off.';
+        action = SnackBarAction(
+          label: 'Turn on',
+          onPressed: () => Geolocator.openLocationSettings(),
         );
-      }
+        break;
+      case LocationFailure.denied:
+        message = 'Photo saved without GPS: location permission was denied.';
+        break;
+      case LocationFailure.deniedForever:
+        message = 'Photo saved without GPS: location permission is blocked for this app.';
+        action = SnackBarAction(
+          label: 'Settings',
+          onPressed: () => Geolocator.openAppSettings(),
+        );
+        break;
+      case LocationFailure.timeout:
+        message = 'Photo saved without GPS: no location fix in time. '
+            'Try again near a window or outdoors.';
+        break;
+      case LocationFailure.error:
+        message = 'Photo saved without GPS: location could not be read.';
+        break;
     }
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(message),
+        backgroundColor: Colors.orange.shade800,
+        duration: const Duration(seconds: 6),
+        action: action,
+      ),
+    );
   }
 
-  Future<void> _pickFromGallery(int subjectIndex) async {
+  // A live camera photo is always taken "now". When it is being attached to a
+  // different day, make that explicit instead of silently mixing the dates.
+  Future<bool> _confirmLivePhotoForOtherDay(DateTime targetDate) async {
+    final result = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Different date selected'),
+        content: Text(
+          'You are viewing ${DateFormat('EEEE, MMMM d, yyyy').format(targetDate)}, '
+          'but this photo and its GPS location will be recorded as taken now '
+          '(${DateFormat('MMM d, yyyy HH:mm').format(DateTime.now())}).\n\n'
+          'Reports will show both dates. Continue?',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Cancel'),
+          ),
+          ElevatedButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Continue'),
+          ),
+        ],
+      ),
+    );
+    return result == true;
+  }
+
+  // Pick or take a photo, copy it into permanent storage, record GPS and the
+  // photo's source, and save the record.
+  Future<void> _attachPhoto(int subjectIndex, ProofSource source) async {
+    // Pin the target record now: the selected date could change while waiting.
+    final targetDate = selectedDate;
+    final dateKey = _getDateKey(targetDate);
+    final subjectName = currentDayAttendance[subjectIndex].subjectName;
+
+    if (source == ProofSource.camera && !_isSameDay(targetDate, DateTime.now())) {
+      final proceed = await _confirmLivePhotoForOtherDay(targetDate);
+      if (!proceed || !mounted) return;
+    }
+
     final XFile? photo = await _picker.pickImage(
-      source: ImageSource.gallery,
+      source: source == ProofSource.camera ? ImageSource.camera : ImageSource.gallery,
       imageQuality: 80,
     );
-    if (photo != null) {
-      // Get GPS location when selecting photo
-      final location = await _getCurrentLocation();
-      
-      setState(() {
-        currentDayAttendance[subjectIndex].photoPath = photo.path;
-        currentDayAttendance[subjectIndex].location = location;
-      });
+    if (photo == null || !mounted) return;
 
-      // Show confirmation with location
-      if (mounted && location != null) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text('Photo saved with GPS: ${location.latitude.toStringAsFixed(4)}, ${location.longitude.toStringAsFixed(4)}'),
-            backgroundColor: Colors.green,
+    final messenger = ScaffoldMessenger.of(context);
+    messenger.showSnackBar(
+      const SnackBar(
+        content: Row(
+          children: [
+            SizedBox(
+              width: 16,
+              height: 16,
+              child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white),
+            ),
+            SizedBox(width: 12),
+            Expanded(child: Text('Saving photo and getting GPS location…')),
+          ],
+        ),
+        duration: Duration(seconds: 40),
+      ),
+    );
+
+    // Copy out of the picker's temporary cache, which the OS may clear.
+    final String fileName;
+    try {
+      fileName = await _persistProofPhoto(photo, dateKey, subjectName);
+    } catch (e) {
+      messenger.hideCurrentSnackBar();
+      messenger.showSnackBar(
+        SnackBar(
+          content: Text('Could not save photo: $e'),
+          backgroundColor: Colors.red,
+        ),
+      );
+      return;
+    }
+
+    final locationResult = await _getCurrentLocation();
+    messenger.hideCurrentSnackBar();
+    if (!mounted) return;
+
+    _initializeDateAttendance(targetDate);
+    final record = _attendanceData[dateKey]!
+        .where((a) => a.subjectName == subjectName)
+        .firstOrNull;
+    if (record == null) {
+      // The subject was deleted while we were waiting.
+      await _deleteStoredFile(_resolveProofFile(fileName));
+      return;
+    }
+
+    final previousPhoto = _resolveProofFile(record.photoPath);
+    setState(() {
+      record.photoPath = fileName;
+      // The old location belonged to the old photo; never carry it over.
+      record.location = locationResult.data;
+      record.photoSource = source;
+      record.photoAddedAt = DateTime.now();
+    });
+    await _saveAttendanceData();
+    await _deleteStoredFile(previousPhoto);
+    if (!mounted) return;
+
+    final location = locationResult.data;
+    if (location != null) {
+      messenger.showSnackBar(
+        SnackBar(
+          content: Text(
+            'Photo saved with GPS: ${location.latitude.toStringAsFixed(4)}, '
+            '${location.longitude.toStringAsFixed(4)}',
           ),
-        );
-      }
+          backgroundColor: Colors.green,
+        ),
+      );
+    } else {
+      _showLocationFailure(locationResult.failure!);
     }
   }
 
@@ -994,6 +1375,7 @@ class _MyHomePageState extends State<MyHomePage> {
     setState(() {
       currentDayAttendance[subjectIndex].status = status;
     });
+    _saveAttendanceData();
   }
 
   void _showPhotoOptions(int subjectIndex) {
@@ -1006,17 +1388,21 @@ class _MyHomePageState extends State<MyHomePage> {
               ListTile(
                 leading: const Icon(Icons.camera_alt),
                 title: const Text('Take Photo'),
+                subtitle: const Text('Photo and GPS recorded live, right now'),
                 onTap: () {
                   Navigator.pop(context);
-                  _takePhoto(subjectIndex);
+                  _attachPhoto(subjectIndex, ProofSource.camera);
                 },
               ),
               ListTile(
                 leading: const Icon(Icons.photo_library),
                 title: const Text('Choose from Gallery'),
+                subtitle: const Text(
+                  'GPS will show where you are now, not where the photo was taken',
+                ),
                 onTap: () {
                   Navigator.pop(context);
-                  _pickFromGallery(subjectIndex);
+                  _attachPhoto(subjectIndex, ProofSource.gallery);
                 },
               ),
               if (currentDayAttendance[subjectIndex].photoPath != null)
@@ -1036,8 +1422,9 @@ class _MyHomePageState extends State<MyHomePage> {
   }
 
   void _viewPhoto(int subjectIndex) {
-    final photoPath = currentDayAttendance[subjectIndex].photoPath;
-    if (photoPath != null) {
+    final subject = currentDayAttendance[subjectIndex];
+    final photoFile = _resolveProofFile(subject.photoPath);
+    if (photoFile != null) {
       showDialog(
         context: context,
         builder: (context) => Dialog(
@@ -1045,7 +1432,7 @@ class _MyHomePageState extends State<MyHomePage> {
             mainAxisSize: MainAxisSize.min,
             children: [
               AppBar(
-                title: Text(currentDayAttendance[subjectIndex].subjectName),
+                title: Text(subject.subjectName),
                 automaticallyImplyLeading: false,
                 actions: [
                   IconButton(
@@ -1054,15 +1441,38 @@ class _MyHomePageState extends State<MyHomePage> {
                   ),
                 ],
               ),
-              Image.file(
-                File(photoPath),
-                fit: BoxFit.contain,
+              Flexible(
+                child: Image.file(
+                  photoFile,
+                  fit: BoxFit.contain,
+                  errorBuilder: (context, error, stackTrace) => const Padding(
+                    padding: EdgeInsets.all(24),
+                    child: Text('Photo file not found on this device.'),
+                  ),
+                ),
               ),
               Padding(
                 padding: const EdgeInsets.all(8.0),
-                child: Text(
-                  DateFormat('EEEE, MMMM d, yyyy').format(selectedDate),
-                  style: Theme.of(context).textTheme.bodyMedium,
+                child: Column(
+                  children: [
+                    Text(
+                      'Class date: ${DateFormat('EEEE, MMMM d, yyyy').format(selectedDate)}',
+                      style: Theme.of(context).textTheme.bodyMedium,
+                    ),
+                    if (subject.photoAddedAt != null)
+                      Text(
+                        'Photo added: ${DateFormat('MMM d, yyyy HH:mm').format(subject.photoAddedAt!)}',
+                        style: Theme.of(context).textTheme.bodySmall,
+                      ),
+                    const SizedBox(height: 4),
+                    Text(
+                      describeProofSource(subject),
+                      textAlign: TextAlign.center,
+                      style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                            color: Colors.grey.shade600,
+                          ),
+                    ),
+                  ],
                 ),
               ),
             ],
@@ -1097,72 +1507,6 @@ class _MyHomePageState extends State<MyHomePage> {
           // Function to calculate attendance
           void calculateAttendance() {
             // Reset stats
-            
-            
-            
-            
-            
-            
-            
-            
-            
-            
-            
-            
-            
-            
-            
-            
-            
-            
-            
-            
-            
-            
-            
-            
-            
-            
-            
-            
-            
-            
-            
-            
-            
-            
-            
-            
-            
-            
-            
-            
-            
-            
-            
-            
-            
-            
-            
-            
-            
-            
-            
-            
-            
-            
-            
-            
-            
-            
-            
-            
-            
-            
-            
-            
-            
-            
             subjectStats = {};
             totalPresent = 0;
             totalAbsent = 0;
@@ -2051,7 +2395,7 @@ class _MyHomePageState extends State<MyHomePage> {
       // Pre-load all images
       final List<pw.Widget> subjectCards = [];
       for (var subject in currentDayAttendance) {
-        subjectCards.add(await _buildSubjectPdfCard(subject));
+        subjectCards.add(await _buildSubjectPdfCard(subject, selectedDate));
       }
 
       // Build PDF content
@@ -2268,7 +2612,12 @@ class _MyHomePageState extends State<MyHomePage> {
     );
   }
 
-  Future<pw.Widget> _buildSubjectPdfCard(SubjectAttendance subject) async {
+  // A gallery photo's GPS is where the phone was when it was attached, so do
+  // not call that time "captured".
+  String _locationTimeLabel(SubjectAttendance subject) =>
+      subject.photoSource == ProofSource.gallery ? 'Recorded at upload' : 'Captured';
+
+  Future<pw.Widget> _buildSubjectPdfCard(SubjectAttendance subject, DateTime classDate) async {
     List<pw.Widget> cardContent = [];
 
     // Subject header with status
@@ -2313,9 +2662,9 @@ class _MyHomePageState extends State<MyHomePage> {
     );
 
     // Photo proof section
-    if (subject.photoPath != null) {
+    final imageFile = _resolveProofFile(subject.photoPath);
+    if (imageFile != null) {
       try {
-        final imageFile = File(subject.photoPath!);
         if (await imageFile.exists()) {
           final imageBytes = await imageFile.readAsBytes();
           final image = pw.MemoryImage(imageBytes);
@@ -2340,6 +2689,27 @@ class _MyHomePageState extends State<MyHomePage> {
                     verticalRadius: 8,
                     child: pw.Image(image, height: 200, fit: pw.BoxFit.contain),
                   ),
+                  pw.SizedBox(height: 6),
+                  pw.Text(
+                    describeProofSource(subject),
+                    style: const pw.TextStyle(fontSize: 9, color: PdfColors.grey700),
+                  ),
+                  if (subject.photoAddedAt != null)
+                    pw.Text(
+                      'Photo added: ${DateFormat('MMM d, yyyy HH:mm:ss').format(subject.photoAddedAt!)}',
+                      style: const pw.TextStyle(fontSize: 9, color: PdfColors.grey700),
+                    ),
+                  if (subject.photoAddedAt != null &&
+                      !_isSameDay(subject.photoAddedAt!, classDate))
+                    pw.Text(
+                      'Note: photo was added on a different day than the class date '
+                      '(${DateFormat('MMM d, yyyy').format(classDate)}).',
+                      style: pw.TextStyle(
+                        fontSize: 9,
+                        color: PdfColors.orange800,
+                        fontWeight: pw.FontWeight.bold,
+                      ),
+                    ),
                 ],
               ),
             ),
@@ -2419,7 +2789,7 @@ class _MyHomePageState extends State<MyHomePage> {
                   style: const pw.TextStyle(fontSize: 10),
                 ),
               pw.Text(
-                'Captured: ${DateFormat('MMM d, yyyy HH:mm:ss').format(subject.location!.timestamp)}',
+                '${_locationTimeLabel(subject)}: ${DateFormat('MMM d, yyyy HH:mm:ss').format(subject.location!.timestamp)}',
                 style: const pw.TextStyle(fontSize: 10, color: PdfColors.grey600),
               ),
               pw.SizedBox(height: 4),
@@ -2462,10 +2832,10 @@ class _MyHomePageState extends State<MyHomePage> {
               child: CircleAvatar(
                 radius: 20,
                 backgroundColor: Colors.deepPurple.shade100,
-                backgroundImage: _profilePicturePath != null
-                    ? FileImage(File(_profilePicturePath!))
+                backgroundImage: _profilePictureFile != null
+                    ? FileImage(_profilePictureFile!)
                     : null,
-                child: _profilePicturePath == null
+                child: _profilePictureFile == null
                     ? const Icon(Icons.face, color: Colors.deepPurple, size: 28)
                     : null,
               ),
@@ -2871,7 +3241,12 @@ class _MyHomePageState extends State<MyHomePage> {
             ],
             const SizedBox(height: 8),
             Text(
-              'Captured: ${DateFormat('MMM d, yyyy HH:mm:ss').format(subject.location!.timestamp)}',
+              '${_locationTimeLabel(subject)}: ${DateFormat('MMM d, yyyy HH:mm:ss').format(subject.location!.timestamp)}',
+              style: TextStyle(color: Colors.grey.shade600, fontSize: 12),
+            ),
+            const SizedBox(height: 8),
+            Text(
+              describeProofSource(subject),
               style: TextStyle(color: Colors.grey.shade600, fontSize: 12),
             ),
           ],
