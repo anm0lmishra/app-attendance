@@ -1,4 +1,9 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- GPS coordinates recorded alongside attendance photo proof (geolocator). -->
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION"/>
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION"/>
+    <!-- Reverse geocoding (coordinates -> address) needs network access in release builds. -->
+    <uses-permission android:name="android.permission.INTERNET"/>
     <application
         android:label="attendance_management"
         android:name="${applicationName}"
