@@ -1170,10 +1170,8 @@ class _MyHomePageState extends State<MyHomePage> {
 
       // Get current position, but never hang indefinitely waiting for a fix.
       final Position position = await Geolocator.getCurrentPosition(
-        locationSettings: const LocationSettings(
-          accuracy: LocationAccuracy.high,
-          timeLimit: Duration(seconds: 15),
-        ),
+        desiredAccuracy: LocationAccuracy.high,
+        timeLimit: const Duration(seconds: 15),
       );
 
       // Try to get address from coordinates
